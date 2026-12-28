@@ -1,0 +1,64 @@
+name: Daily KB Delta Sync
+
+on:
+  schedule:
+    # Run once daily at 02:17 UTC (off-minute avoids top-of-hour queue spikes)
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: daily-kb-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build Docker image
+        run: docker build -t doom .
+
+      - name: Run daily delta sync inside Docker
+        env:
+          API_KEY: ${{ secrets.API_KEY }}
+          VECTOR_STORE_ID: ${{ secrets.VECTOR_STORE_ID }}
+          LOG_GIST_ID: ${{ secrets.LOG_GIST_ID }}
+          LOG_GIST_TOKEN: ${{ secrets.LOG_GIST_TOKEN }}
+        run: |
+          mkdir -p out && chmod 777 out
+          docker run --rm \
+            -v "$PWD/out:/out" \
+            -e API_KEY \
+            -e VECTOR_STORE_ID \
+            -e LOG_GIST_ID \
+            -e LOG_GIST_TOKEN \
+            -e RUN_SOURCE="github-actions-docker" \
+            doom main.py --summary-path /out/run_summary.json
+
+      - name: Write job summary
+        if: always() && hashFiles('out/run_summary.json') != ''
+        run: |
+          python3 -c '
+          import json
+          d = json.load(open("out/run_summary.json"))
+          print("### Daily Sync Summary\n")
+          print("| Metric | Value |")
+          print("| --- | --- |")
+          for k in ["timestamp_utc", "vector_store_id", "total_scraped", "added", "updated", "skipped", "failed", "files_embedded", "chunks_embedded", "total_files_in_store", "store_usage_bytes", "duration_seconds", "exit_code"]:
+              print(f"| `{k}` | `{d.get(k)}` |")
+          ' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload last run artifact
+        if: always() && hashFiles('out/run_summary.json') != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: run-summary
+          path: out/run_summary.json
+          retention-days: 30
