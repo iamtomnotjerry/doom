@@ -28,7 +28,7 @@ def format_history_row(payload: dict[str, Any]) -> str:
         f"| {payload['skipped']} "
         f"| {payload['failed']} "
         f"| {payload['files_embedded']} "
-        f"| {payload['chunks_embedded']} "
+        f"| {payload.get('estimated_chunks_embedded', payload.get('chunks_embedded', 0))} "
         f"| {payload['total_files_in_store']} "
         f"| {payload['duration_seconds']:.2f}s "
         f"| {payload['exit_code']} |"

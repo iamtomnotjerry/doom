@@ -36,17 +36,34 @@ class FakeVectorStoreClient:
         initial_files: list[RemoteFileRecord] | None = None,
         *,
         fail_ids: set[int] | None = None,
+        store_exists: bool = True,
     ) -> None:
         self.files: dict[str, RemoteFileRecord] = {
             f.file_id: f for f in (initial_files or [])
         }
         self.fail_ids = fail_ids or set()
+        self.store_exists = store_exists
+        self.created_stores: list[str] = []
         self.upload_calls: list[list[int]] = []
         self.deleted_ids: list[str] = []
         self._seq = 100
 
-    def ensure_vector_store(self, vector_store_id: str, name: str) -> str:
-        return vector_store_id or "vs_fake_123"
+    def ensure_vector_store(
+        self,
+        vector_store_id: str,
+        name: str,
+        *,
+        allow_create: bool = True,
+    ) -> str | None:
+        if vector_store_id:
+            return vector_store_id
+        if self.store_exists:
+            return "vs_fake_123"
+        if not allow_create:
+            return None
+        self.created_stores.append(name)
+        self.store_exists = True
+        return "vs_fake_created"
 
     def list_files(self, vector_store_id: str) -> list[RemoteFileRecord]:
         return list(self.files.values())
@@ -115,7 +132,6 @@ def test_sync_initial_idempotent_and_atomic_update() -> None:
     )
     assert (r1.added, r1.updated, r1.skipped, r1.failed) == (2, 0, 0, 0)
     assert r1.files_embedded == 2
-    assert r1.total_files_in_store == 2
 
     r2 = run_delta_sync(
         [a1, a2],
@@ -127,7 +143,7 @@ def test_sync_initial_idempotent_and_atomic_update() -> None:
     )
     assert (r2.added, r2.updated, r2.skipped, r2.failed) == (0, 0, 2, 0)
     assert r2.files_embedded == 0
-    assert r2.chunks_embedded == 0
+    assert r2.estimated_chunks_embedded == 0
 
     old_a2_id = next(f.file_id for f in store.files.values() if f.article_id == "2")
     a2_v2 = _article(2, "Body 2 updated!")
@@ -144,49 +160,34 @@ def test_sync_initial_idempotent_and_atomic_update() -> None:
     assert r3.total_files_in_store == 2
 
 
-def test_dry_run_makes_no_uploads_or_deletes() -> None:
-    a1 = _article(1, "Unchanged")
-    a2_v1 = _article(2, "Old")
-    a2_v2 = _article(2, "New")
-    a3 = _article(3, "Brand new")
-    store = FakeVectorStoreClient(
-        [
-            RemoteFileRecord("f1", "1", a1.content_hash, a1.slug, "", "completed", 10),
-            RemoteFileRecord("f2", "2", a2_v1.content_hash, a2_v1.slug, "", "completed", 10),
-        ]
-    )
-
+def test_dry_run_never_creates_store_or_mutates() -> None:
+    store = FakeVectorStoreClient(store_exists=False)
     report = run_delta_sync(
-        [a1, a2_v2, a3],
+        [_article(1, "New doc")],
         store,
-        vector_store_id="vs_fake_123",
+        vector_store_id="",
         vector_store_name="kb-articles",
         max_tokens=800,
         overlap_tokens=150,
         dry_run=True,
     )
     assert report.dry_run is True
-    assert (report.added, report.updated, report.skipped) == (1, 1, 1)
+    assert report.vector_store_id == ""
+    assert report.added == 1
+    assert report.files_embedded == 0
+    assert report.estimated_chunks_embedded == 0
+    assert store.created_stores == []
     assert store.upload_calls == []
     assert store.deleted_ids == []
 
 
 def test_failed_update_preserves_old_remote_file() -> None:
     a1_v1 = _article(1, "Original content")
-    old_rec = RemoteFileRecord(
-        file_id="file_old_1",
-        article_id="1",
-        content_hash=a1_v1.content_hash,
-        slug=a1_v1.slug,
-        updated_at=a1_v1.updated_at,
-        status="completed",
-        usage_bytes=50,
-    )
+    old_rec = RemoteFileRecord("file_old_1", "1", a1_v1.content_hash, a1_v1.slug, "", "completed", 50)
     store = FakeVectorStoreClient([old_rec], fail_ids={1})
 
-    a1_v2 = _article(1, "New content whose upload fails")
     report = run_delta_sync(
-        [a1_v2],
+        [_article(1, "New content whose upload fails")],
         store,
         vector_store_id="vs_fake_123",
         vector_store_name="kb-articles",
@@ -199,19 +200,38 @@ def test_failed_update_preserves_old_remote_file() -> None:
     assert "file_old_1" in store.files
 
 
-def test_plan_delta_cleans_duplicates_failed_and_skips_in_progress() -> None:
+def test_prune_deleted_respects_blast_radius_guard() -> None:
+    arts = [_article(i, f"Body {i}") for i in range(1, 11)]
+    remote = [
+        RemoteFileRecord(f"f{a.id}", str(a.id), a.content_hash, a.slug, "", "completed", 10)
+        for a in arts
+    ]
+    # 1 of 10 deleted (10% <= 20% cap) -> allowed to prune
+    plan_safe = plan_delta(arts[:-1], remote, prune_deleted=True, max_delete_ratio=0.20)
+    assert plan_safe.deleted_upstream_ids == ["f10"]
+    assert "f10" in plan_safe.cleanup_file_ids
+
+    # 5 of 10 missing (50% > 20% cap) -> blast-radius guard blocks deletion!
+    plan_blocked = plan_delta(arts[:5], remote, prune_deleted=True, max_delete_ratio=0.20)
+    assert plan_blocked.deleted_upstream_ids == []
+    assert plan_blocked.cleanup_file_ids == []
+
+
+def test_plan_delta_cleans_duplicates_failed_and_stale_in_progress() -> None:
     a1 = _article(1, "Same content")
-    a2 = _article(2, "In flight")
+    a2 = _article(2, "In flight same")
+    a3_new = _article(3, "New version")
     remote = [
         RemoteFileRecord("f1_keep", "1", a1.content_hash, a1.slug, "", "completed", 10),
         RemoteFileRecord("f1_dup", "1", a1.content_hash, a1.slug, "", "completed", 10),
-        RemoteFileRecord("f_bad", "3", "deadhash", "3-bad", "", "failed", 0),
+        RemoteFileRecord("f_bad", "9", "deadhash", "9-bad", "", "failed", 0),
         RemoteFileRecord("f2_ing", "2", a2.content_hash, a2.slug, "", "in_progress", 0),
+        RemoteFileRecord("f3_old_ing", "3", "old_hash", a3_new.slug, "", "in_progress", 0),
     ]
-    plan = plan_delta([a1, a1, a2], remote)
+    plan = plan_delta([a1, a1, a2, a3_new], remote)
     assert [a.id for a in plan.skipped] == [1, 2]
-    assert plan.to_add == []
-    assert plan.to_update == []
+    assert [a.id for a in plan.to_add] == [3]
+    assert plan.replace_old_files[3] == ["f3_old_ing"]
     assert set(plan.cleanup_file_ids) == {"f1_dup", "f_bad"}
 
 

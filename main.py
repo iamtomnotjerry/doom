@@ -104,13 +104,13 @@ def log_report(report: SyncReport) -> None:
     logger.info(
         "Embedded this run    : files=%d chunks=%d tokens=%d",
         report.files_embedded,
-        report.chunks_embedded,
+        report.estimated_chunks_embedded,
         report.tokens_embedded,
     )
     logger.info(
         "Vector store totals  : completed_files=%d corpus_chunks=%d usage_bytes=%d",
         report.total_files_in_store,
-        report.total_corpus_chunks,
+        report.estimated_corpus_chunks,
         report.store_usage_bytes,
     )
     logger.info("Duration             : %.2fs", report.duration_seconds)
@@ -152,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             max_tokens=settings.chunk_max_tokens,
             overlap_tokens=settings.chunk_overlap_tokens,
             dry_run=args.dry_run,
+            prune_deleted=(args.limit == 0),
         )
 
         exit_code = 0 if report.failed == 0 else 1
