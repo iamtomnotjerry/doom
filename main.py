@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -12,6 +13,7 @@ from src.cleaner import clean_article, save_markdown
 from src.config import load_settings
 from src.scraper import ZendeskScraper
 from src.sync import SyncReport, run_delta_sync
+from src.reporter import publish_run_to_gist
 from src.vector_store import OpenAIVectorStoreClient
 
 logger = logging.getLogger("doom")
@@ -73,15 +75,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def write_summary(report: SyncReport, summary_path: Path, exit_code: int) -> None:
-    payload = {
+def write_summary(report: SyncReport, summary_path: Path, exit_code: int) -> dict[str, object]:
+    payload: dict[str, object] = {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run_source": os.getenv("RUN_SOURCE", "local").strip() or "local",
         "exit_code": exit_code,
         **report.to_dict(),
     }
     if summary_path.parent != Path("."):
         summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return payload
 
 
 def log_report(report: SyncReport) -> None:
@@ -152,7 +156,8 @@ def main(argv: list[str] | None = None) -> int:
 
         exit_code = 0 if report.failed == 0 else 1
         log_report(report)
-        write_summary(report, args.summary_path, exit_code)
+        payload = write_summary(report, args.summary_path, exit_code)
+        publish_run_to_gist(payload)
         return exit_code
     except Exception:
         logger.exception("Sync job failed with unhandled error")
