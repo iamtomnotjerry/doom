@@ -26,8 +26,13 @@ def _get_encoding(name: str = DEFAULT_ENCODING_NAME) -> tiktoken.Encoding:
 
 def validate_chunk_params(max_tokens: int, overlap_tokens: int) -> None:
     """Validate parameters against OpenAI static chunking strategy constraints."""
-    if isinstance(max_tokens, bool) or isinstance(overlap_tokens, bool):
-        raise ValueError("Chunk parameters must be integers, not booleans.")
+    if (
+        isinstance(max_tokens, bool)
+        or isinstance(overlap_tokens, bool)
+        or not isinstance(max_tokens, int)
+        or not isinstance(overlap_tokens, int)
+    ):
+        raise ValueError("Chunk parameters must be integers, not booleans or floats.")
     if not (MIN_CHUNK_TOKENS <= max_tokens <= MAX_CHUNK_TOKENS):
         raise ValueError(
             f"max_tokens must be between {MIN_CHUNK_TOKENS} and {MAX_CHUNK_TOKENS}, got {max_tokens}"
@@ -61,7 +66,7 @@ def count_tokens(text: str, encoding_name: str = DEFAULT_ENCODING_NAME) -> int:
 def estimate_chunk_count(token_count: int, max_tokens: int, overlap_tokens: int) -> int:
     """Estimate chunk count using a client-side sliding window matching static chunking params."""
     validate_chunk_params(max_tokens, overlap_tokens)
-    if isinstance(token_count, bool) or token_count < 0:
+    if isinstance(token_count, bool) or not isinstance(token_count, int) or token_count < 0:
         raise ValueError(f"token_count must be a non-negative integer, got {token_count!r}")
     if token_count == 0:
         return 0

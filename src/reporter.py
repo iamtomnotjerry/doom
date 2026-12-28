@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from src.config import redact_secrets
+
 logger = logging.getLogger(__name__)
 
 GITHUB_API_VERSION = "2022-11-28"
@@ -93,27 +95,45 @@ def publish_run_to_gist(
     try:
         get_resp = http.get(url, headers=headers)
         get_resp.raise_for_status()
-        files = get_resp.json().get("files") or {}
+        data = get_resp.json()
+        if not isinstance(data, dict):
+            logger.warning("Skipping Gist publish: unexpected GET response type %s.", type(data).__name__)
+            return None
+        files = data.get("files")
+        if not isinstance(files, dict):
+            logger.warning("Skipping Gist publish: missing or invalid 'files' object in GET response.")
+            return None
         history_meta = files.get("run_history.md") or {}
+        if not isinstance(history_meta, dict):
+            logger.warning("Skipping Gist publish: invalid 'run_history.md' metadata in GET response.")
+            return None
         if history_meta.get("truncated"):
             logger.warning("Skipping Gist publish: existing run_history.md is truncated.")
             return None
         existing_md = str(history_meta.get("content") or "")
 
-        updated_history = merge_history_markdown(existing_md, format_history_row(payload))
+        safe_payload = dict(payload)
+        if isinstance(safe_payload.get("error"), str):
+            safe_payload["error"] = redact_secrets(safe_payload["error"])
+
+        updated_history = merge_history_markdown(existing_md, format_history_row(safe_payload))
         patch_body = {
             "files": {
-                "latest_run.json": {"content": json.dumps(payload, indent=2) + "\n"},
+                "latest_run.json": {"content": json.dumps(safe_payload, indent=2) + "\n"},
                 "run_history.md": {"content": updated_history},
             }
         }
         patch_resp = http.patch(url, headers=headers, json=patch_body)
         patch_resp.raise_for_status()
-        html_url = str(patch_resp.json().get("html_url") or f"https://gist.github.com/{resolved_gist_id}")
+        patch_data = patch_resp.json()
+        if not isinstance(patch_data, dict):
+            logger.warning("Skipping Gist URL extraction: unexpected PATCH response type %s.", type(patch_data).__name__)
+            return f"https://gist.github.com/{resolved_gist_id}"
+        html_url = str(patch_data.get("html_url") or f"https://gist.github.com/{resolved_gist_id}")
         logger.info("Published public run log artifact to %s", html_url)
         return html_url
     except Exception as exc:
-        logger.warning("Could not publish run log to Gist: %s", exc)
+        logger.warning("Could not publish run log to Gist: %s", redact_secrets(str(exc)))
         return None
     finally:
         if owns_client:

@@ -40,7 +40,7 @@ BOILERPLATE_HEADING_RE = re.compile(
 )
 BOILERPLATE_TEXT_RE = re.compile(
     r"(?:optisigns\s+is\s+(?:the|a)\s+leader\s+in\s+digital\s+signage"
-    r"|if\s+you\s+have\s+(?:any\s+)?additional\s+questions,\s+concerns\s+or\s+(?:any\s+)?feedback\s+about\s+optisigns)",
+    r"|if\s+you\s+have\s+(?:any\s+)?additional\s+questions(?:,?\s+concerns)?,?\s+or\s+(?:any\s+)?feedback\s+about\s+optisigns)",
     re.IGNORECASE,
 )
 RELATED_HEADING_RE = re.compile(r"^related\s+articles?:?$", re.IGNORECASE)
@@ -79,6 +79,7 @@ class CleanedArticle:
     section: str
     markdown: str
     content_hash: str
+    body_markdown: str = ""
 
 
 def _collapse_inline(text: str) -> str:
@@ -99,7 +100,7 @@ def _is_descriptive_alt(alt: str) -> bool:
 
 def _sanitize_url(raw_url: str, *, allowed_schemes: set[str]) -> str | None:
     """Validate URL scheme, fix double-escaped &amp;, strip tracking params, and escape MD parens."""
-    url = raw_url.strip().replace("&amp;", "&")
+    url = re.sub(r"[\r\n\t]+", "", raw_url).strip().replace("&amp;", "&")
     if not url:
         return None
     if url.startswith("//"):
@@ -127,7 +128,7 @@ def _normalize_iframe_url(src: str) -> tuple[str, str] | None:
     if not clean:
         return None
     parsed = urlparse(clean)
-    host = parsed.netloc.lower().split(":")[0]
+    host = (parsed.hostname or "").lower()
     if _is_host(host, "youtube.com") or _is_host(host, "youtube-nocookie.com"):
         match = re.search(r"/embed/([A-Za-z0-9_-]+)", parsed.path)
         if match:
@@ -297,7 +298,7 @@ def _render_pre(tag: Tag) -> str:
         for cls in code_tag.get("class") or []:
             if cls.startswith("language-"):
                 candidate = cls[len("language-") :].strip().lower()
-                if candidate and candidate != "auto":
+                if candidate and candidate != "auto" and re.fullmatch(r"[a-z0-9_+-]{1,32}", candidate):
                     lang = candidate
                 break
 
@@ -361,7 +362,7 @@ def _render_table(tag: Tag) -> str:
         return "\n".join(f"> {line}" for line in cells_flat)
 
     padded = [r + [""] * (max_cols - len(r)) for r in matrix]
-    escaped = [[re.sub(r"(?<!\\)\|", r"\|", cell) for cell in r] for r in padded]
+    escaped = [[re.sub(r"(?<!\\)((?:\\\\)*)\|", r"\1\|", cell) for cell in r] for r in padded]
     header = "| " + " | ".join(escaped[0]) + " |"
     separator = "| " + " | ".join(["---"] * max_cols) + " |"
     body_rows = ["| " + " | ".join(r) + " |" for r in escaped[1:]]
@@ -490,7 +491,7 @@ def _post_normalize_markdown(md: str) -> str:
     lines: list[str] = []
     open_fence_len = 0
     for line in md.splitlines():
-        fence_match = re.match(r"^\s{0,3}(`{3,})(.*)$", line)
+        fence_match = re.match(r"^[ \t]*(`{3,})([^`]*)$", line)
         if fence_match:
             ticks_len = len(fence_match.group(1))
             rest = fence_match.group(2).strip()
@@ -574,6 +575,7 @@ def clean_article(raw: RawArticle) -> CleanedArticle:
         section=raw.section,
         markdown=markdown,
         content_hash=content_hash,
+        body_markdown=body_md,
     )
 
 

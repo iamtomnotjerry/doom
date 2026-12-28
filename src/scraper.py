@@ -88,6 +88,8 @@ class ZendeskScraper:
         parsed_base = urlparse(self.base_url)
         self._allowed_scheme = parsed_base.scheme.lower()
         self._allowed_netloc = parsed_base.netloc.lower()
+        if self._allowed_scheme not in {"http", "https"} or not self._allowed_netloc:
+            raise ValueError(f"Invalid Zendesk base_url: {base_url!r}")
         self.max_retries = max_retries
         self._owns_client = client is None
         self._client = client or httpx.Client(
@@ -174,14 +176,33 @@ class ZendeskScraper:
         visited: set[str] = set()
         while next_url:
             if next_url in visited:
-                logger.warning("Detected pagination cycle at %s; stopping.", next_url)
-                break
+                raise RuntimeError(
+                    f"Detected pagination cycle at {next_url!r}; aborting to prevent truncated scrape."
+                )
             self._validate_same_origin(next_url)
             visited.add(next_url)
             payload = self._get_json(next_url)
-            for item in payload.get(key) or []:
+            raw_items = payload.get(key)
+            if raw_items is None:
+                items: list[Any] = []
+            elif isinstance(raw_items, list):
+                items = raw_items
+            else:
+                raise ValueError(
+                    f"Expected list for {key!r} from {next_url}, got {type(raw_items).__name__}"
+                )
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"Expected dict item in {key!r} from {next_url}, got {type(item).__name__}"
+                    )
                 yield item
-            next_url = payload.get("next_page")
+            raw_next = payload.get("next_page")
+            if raw_next is not None and not isinstance(raw_next, str):
+                raise ValueError(
+                    f"Expected string or null for 'next_page' from {next_url}, got {type(raw_next).__name__}"
+                )
+            next_url = raw_next.strip() or None if isinstance(raw_next, str) else None
 
     def _fetch_taxonomy(self) -> tuple[dict[int, str], dict[int, tuple[str, int]]]:
         categories = {

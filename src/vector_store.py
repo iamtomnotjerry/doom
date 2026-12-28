@@ -205,8 +205,16 @@ class OpenAIVectorStoreClient:
         max_poll_seconds: float = DEFAULT_MAX_POLL_SECONDS,
     ) -> UploadBatchResult:
         """Upload Markdown articles in bounded batches with timeout and orphan-file cleanup."""
-        if not (1 <= batch_size <= MAX_BATCH_SIZE):
-            raise ValueError(f"batch_size must be between 1 and {MAX_BATCH_SIZE}, got {batch_size}")
+        if (
+            isinstance(batch_size, bool)
+            or not isinstance(batch_size, int)
+            or not (1 <= batch_size <= MAX_BATCH_SIZE)
+        ):
+            raise ValueError(
+                f"batch_size must be an integer between 1 and {MAX_BATCH_SIZE}, got {batch_size!r}"
+            )
+        if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+            raise ValueError(f"max_workers must be an integer >= 1, got {max_workers!r}")
 
         # Deduplicate by article ID to prevent duplicate orphan uploads
         unique_articles: list[CleanedArticle] = []
@@ -265,22 +273,37 @@ class OpenAIVectorStoreClient:
                     }
                 )
 
+            created_batch_id: str | None = None
             try:
                 created_batch = self._client.vector_stores.file_batches.create(
                     vector_store_id=vector_store_id,
                     files=file_items,
                 )
+                created_batch_id = created_batch.id
                 batch = self._poll_batch_with_timeout(
                     vector_store_id,
-                    created_batch.id,
+                    created_batch_id,
                     poll_interval_seconds=poll_interval_seconds,
                     max_poll_seconds=max_poll_seconds,
                 )
             except Exception as exc:
                 logger.error("Vector store batch failed for %d files: %s", len(file_items), exc)
+                if created_batch_id is not None and not isinstance(exc, TimeoutError):
+                    try:
+                        self._client.vector_stores.file_batches.cancel(
+                            batch_id=created_batch_id,
+                            vector_store_id=vector_store_id,
+                        )
+                    except Exception as cancel_exc:
+                        logger.warning(
+                            "Failed to cancel failed batch %s: %s", created_batch_id, cancel_exc
+                        )
                 for aid, fid in batch_uploaded.items():
                     failed_article_ids.append(aid)
-                    self._safe_delete_raw_file(fid)
+                    if created_batch_id is not None:
+                        self._safe_delete_file(vector_store_id, fid)
+                    else:
+                        self._safe_delete_raw_file(fid)
                 batch_failed += len(batch_uploaded)
                 continue
 

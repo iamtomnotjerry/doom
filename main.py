@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from src.cleaner import clean_article, save_markdown
-from src.config import load_settings
+from src.config import load_settings, redact_secrets
 from src.reporter import publish_run_to_gist
 from src.scraper import ZendeskScraper
 from src.sync import SyncReport, run_delta_sync
@@ -96,14 +96,20 @@ def write_summary(report: SyncReport, summary_path: Path, exit_code: int) -> dic
     return payload
 
 
-def write_failure_summary(error_message: str, summary_path: Path, duration: float) -> dict[str, Any]:
+def write_failure_summary(
+    error_message: str,
+    summary_path: Path,
+    duration: float,
+    *,
+    dry_run: bool = False,
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "timestamp_utc": _utc_now(),
         "run_source": os.getenv("RUN_SOURCE", "local").strip() or "local",
         "exit_code": 1,
-        "error": error_message,
+        "error": redact_secrets(error_message),
         "vector_store_id": "",
-        "dry_run": False,
+        "dry_run": dry_run,
         "total_scraped": 0,
         "added": 0,
         "updated": 0,
@@ -172,16 +178,30 @@ def main(argv: list[str] | None = None) -> int:
                 "Scrape returned 0 articles",
                 args.summary_path,
                 time.monotonic() - started,
+                dry_run=args.dry_run,
             )
-            publish_run_to_gist(payload)
+            if not args.dry_run:
+                publish_run_to_gist(payload)
             return 1
 
         cleaned_articles = [
             cleaned
             for raw in raw_articles
-            if (cleaned := clean_article(raw)).markdown.strip()
+            if (cleaned := clean_article(raw)).body_markdown.strip()
         ]
         logger.info("Cleaned %d articles to Markdown", len(cleaned_articles))
+
+        if args.limit == 0 and not cleaned_articles:
+            logger.error("All scraped articles cleaned to empty bodies; aborting sync.")
+            payload = write_failure_summary(
+                "All scraped articles cleaned to empty bodies",
+                args.summary_path,
+                time.monotonic() - started,
+                dry_run=args.dry_run,
+            )
+            if not args.dry_run:
+                publish_run_to_gist(payload)
+            return 1
 
         if not args.skip_save_local and not args.dry_run:
             for article in cleaned_articles:
@@ -213,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"{type(exc).__name__}: {exc}",
                 args.summary_path,
                 time.monotonic() - started,
+                dry_run=args.dry_run,
             )
             if not args.dry_run:
                 publish_run_to_gist(payload)

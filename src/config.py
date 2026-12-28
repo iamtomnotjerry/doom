@@ -1,10 +1,33 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+_OPENAI_KEY_RE = re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{12,}\b")
+_GITHUB_TOKEN_RE = re.compile(
+    r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"
+)
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+|Bearer\s+)[^\s\"',;]+"
+)
+_KV_SECRET_RE = re.compile(
+    r"(?i)((?:api[_-]?key|token|secret)\s*[:=]\s*)[^\s\"',;&]+"
+)
+
+
+def redact_secrets(text: str, *, max_length: int = 500) -> str:
+    """Mask common API keys/tokens in error strings and truncate length."""
+    masked = _OPENAI_KEY_RE.sub("sk-[REDACTED]", text)
+    masked = _GITHUB_TOKEN_RE.sub("[REDACTED_TOKEN]", masked)
+    masked = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", masked)
+    masked = _KV_SECRET_RE.sub(r"\1[REDACTED]", masked)
+    if max_length > 0 and len(masked) > max_length:
+        return masked[: max_length - 3] + "..." if max_length > 3 else masked[:max_length]
+    return masked
 
 DEFAULT_ZENDESK_BASE_URL = "https://support.optisigns.com/api/v2/help_center/en-us"
 DEFAULT_VECTOR_STORE_NAME = "kb-articles"
@@ -54,8 +77,9 @@ def load_settings(*, require_api_key: bool = True) -> Settings:
         or DEFAULT_VECTOR_STORE_NAME,
         openai_model=os.getenv("OPENAI_MODEL", DEFAULT_OPENAI_MODEL).strip()
         or DEFAULT_OPENAI_MODEL,
-        zendesk_base_url=os.getenv("ZENDESK_BASE_URL", DEFAULT_ZENDESK_BASE_URL)
-        .strip()
-        .rstrip("/"),
-        articles_dir=Path(os.getenv("ARTICLES_DIR", "data/articles")),
+        zendesk_base_url=(
+            os.getenv("ZENDESK_BASE_URL", DEFAULT_ZENDESK_BASE_URL).strip()
+            or DEFAULT_ZENDESK_BASE_URL
+        ).rstrip("/"),
+        articles_dir=Path(os.getenv("ARTICLES_DIR", "data/articles").strip() or "data/articles"),
     )
