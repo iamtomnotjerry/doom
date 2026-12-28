@@ -12,10 +12,10 @@ _GITHUB_TOKEN_RE = re.compile(
     r"\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}|github_pat_[A-Za-z0-9_]{12,})\b"
 )
 _AUTH_HEADER_RE = re.compile(
-    r"(?i)(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+|Bearer\s+)[^\s\"',;]+"
+    r'(?i)(Authorization\s*[:=]\s*(?:Bearer|Basic)\s+|Bearer\s+)(["\']?)[^\s"\',;]+\2'
 )
 _KV_SECRET_RE = re.compile(
-    r"(?i)((?:api[_-]?key|token|secret)\s*[:=]\s*)[^\s\"',;&]+"
+    r'(?i)(["\']?(?:api[_-]?key|token|secret)["\']?\s*[:=]\s*)(["\']?)[^\s"\',;&}]+\2'
 )
 
 
@@ -23,8 +23,8 @@ def redact_secrets(text: str, *, max_length: int = 500) -> str:
     """Mask common API keys/tokens in error strings and truncate length."""
     masked = _OPENAI_KEY_RE.sub("sk-[REDACTED]", text)
     masked = _GITHUB_TOKEN_RE.sub("[REDACTED_TOKEN]", masked)
-    masked = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", masked)
-    masked = _KV_SECRET_RE.sub(r"\1[REDACTED]", masked)
+    masked = _AUTH_HEADER_RE.sub(r"\1\2[REDACTED]\2", masked)
+    masked = _KV_SECRET_RE.sub(r"\1\2[REDACTED]\2", masked)
     if max_length > 0 and len(masked) > max_length:
         return masked[: max_length - 3] + "..." if max_length > 3 else masked[:max_length]
     return masked

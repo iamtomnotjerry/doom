@@ -227,7 +227,11 @@ def main(argv: list[str] | None = None) -> int:
             publish_run_to_gist(payload)
         return exit_code
     except Exception as exc:
-        logger.exception("Sync job failed with unhandled error")
+        logger.error(
+            "Sync job failed with unhandled error: %s: %s",
+            type(exc).__name__,
+            redact_secrets(str(exc)),
+        )
         try:
             payload = write_failure_summary(
                 f"{type(exc).__name__}: {exc}",

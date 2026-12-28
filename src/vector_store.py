@@ -262,9 +262,7 @@ class OpenAIVectorStoreClient:
                 continue
 
             file_items: list[dict[str, Any]] = []
-            file_id_to_article_id: dict[str, int] = {}
             for aid, fid in batch_uploaded.items():
-                file_id_to_article_id[fid] = aid
                 file_items.append(
                     {
                         "file_id": fid,
