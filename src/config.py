@@ -8,13 +8,13 @@ from dotenv import load_dotenv
 
 DEFAULT_ZENDESK_BASE_URL = "https://support.optisigns.com/api/v2/help_center/en-us"
 DEFAULT_VECTOR_STORE_NAME = "kb-articles"
-DEFAULT_OPENAI_MODEL = "gpt-4o-mini"
+DEFAULT_OPENAI_MODEL = "gpt-6-luna"
 
 # Chunking defaults aligned with OpenAI Vector Store static chunking strategy
 DEFAULT_CHUNK_MAX_TOKENS = 800
 DEFAULT_CHUNK_OVERLAP_TOKENS = 150
 
-# Verbatim system prompt required by the specification (\u2022 renders as bullet "•")
+# Verbatim system prompt required by the specification (\u2022 renders as Unicode bullet)
 OPTIBOT_SYSTEM_PROMPT = (
     "You are OptiBot, the customer-support bot for OptiSigns.com.\n"
     "\u2022 Tone: helpful, factual, concise.\n"
