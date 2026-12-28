@@ -7,7 +7,7 @@ from typing import Any
 
 import tiktoken
 
-# OpenAI Vector Store file_search uses cl100k_base token counting for static chunking
+# Client-side token estimator aligned with OpenAI Vector Store static chunking config
 DEFAULT_ENCODING_NAME = "cl100k_base"
 MIN_CHUNK_TOKENS = 100
 MAX_CHUNK_TOKENS = 4096
@@ -26,6 +26,8 @@ def _get_encoding(name: str = DEFAULT_ENCODING_NAME) -> tiktoken.Encoding:
 
 def validate_chunk_params(max_tokens: int, overlap_tokens: int) -> None:
     """Validate parameters against OpenAI static chunking strategy constraints."""
+    if isinstance(max_tokens, bool) or isinstance(overlap_tokens, bool):
+        raise ValueError("Chunk parameters must be integers, not booleans.")
     if not (MIN_CHUNK_TOKENS <= max_tokens <= MAX_CHUNK_TOKENS):
         raise ValueError(
             f"max_tokens must be between {MIN_CHUNK_TOKENS} and {MAX_CHUNK_TOKENS}, got {max_tokens}"
@@ -50,16 +52,18 @@ def build_openai_chunking_strategy(max_tokens: int, overlap_tokens: int) -> dict
 
 
 def count_tokens(text: str, encoding_name: str = DEFAULT_ENCODING_NAME) -> int:
-    """Count tokens in text using OpenAI's tiktoken tokenizer."""
+    """Count tokens in text using OpenAI's tiktoken tokenizer (special token literals allowed)."""
     if not text:
         return 0
     return len(_get_encoding(encoding_name).encode(text, disallowed_special=()))
 
 
 def estimate_chunk_count(token_count: int, max_tokens: int, overlap_tokens: int) -> int:
-    """Calculate exact chunk count produced by a sliding window (max_tokens, overlap_tokens)."""
+    """Estimate chunk count using a client-side sliding window matching static chunking params."""
     validate_chunk_params(max_tokens, overlap_tokens)
-    if token_count <= 0:
+    if isinstance(token_count, bool) or token_count < 0:
+        raise ValueError(f"token_count must be a non-negative integer, got {token_count!r}")
+    if token_count == 0:
         return 0
     if token_count <= max_tokens:
         return 1
@@ -73,7 +77,7 @@ def analyze_markdown_chunks(
     max_tokens: int,
     overlap_tokens: int,
 ) -> ChunkStats:
-    """Return token count and estimated chunk count for a Markdown document."""
+    """Return token count and client-side estimated chunk count for a Markdown document."""
     tokens = count_tokens(markdown)
     chunks = estimate_chunk_count(tokens, max_tokens, overlap_tokens)
     return ChunkStats(tokens=tokens, chunks=chunks)

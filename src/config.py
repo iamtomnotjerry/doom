@@ -40,8 +40,8 @@ def load_settings(*, require_api_key: bool = True) -> Settings:
     """Load settings from environment variables (falling back to local .env)."""
     load_dotenv(override=False)
 
-    # Support API_KEY (required Docker contract) with OPENAI_API_KEY fallback
-    api_key = (os.getenv("API_KEY") or os.getenv("OPENAI_API_KEY") or "").strip()
+    # Support API_KEY (required Docker contract) with clean OPENAI_API_KEY fallback
+    api_key = (os.getenv("API_KEY") or "").strip() or (os.getenv("OPENAI_API_KEY") or "").strip()
     if require_api_key and not api_key:
         raise ValueError(
             "Missing OpenAI API key. Set API_KEY (or OPENAI_API_KEY) in environment or .env."

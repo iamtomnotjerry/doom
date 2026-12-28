@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 import httpx
 
@@ -15,6 +18,9 @@ logger = logging.getLogger(__name__)
 DEFAULT_USER_AGENT = "doom-kb-sync/1.0"
 DEFAULT_TIMEOUT_SECONDS = 20.0
 DEFAULT_MAX_RETRIES = 3
+MAX_RETRY_AFTER_SECONDS = 60.0
+MAX_SLUG_LENGTH = 120
+RETRYABLE_4XX_CODES = {408, 425, 429}
 
 
 @dataclass(frozen=True)
@@ -32,26 +38,38 @@ class RawArticle:
 
 
 def extract_slug(html_url: str, article_id: int) -> str:
-    """Extract a deterministic, filesystem-safe slug from a Zendesk article URL.
-
-    Example:
-        .../articles/360051014713-How-to-Use-YouTube-with-OptiSigns
-        -> 360051014713-how-to-use-youtube-with-optisigns
-    """
-    path = urlparse(html_url).path.rstrip("/")
+    """Extract a deterministic, unique, filesystem-safe slug from a Zendesk article URL."""
+    path = unquote(urlparse(html_url).path).rstrip("/")
     raw_segment = path.split("/")[-1] if path else ""
     cleaned = re.sub(r"[^a-z0-9-]+", "-", raw_segment.lower()).strip("-")
-    return cleaned or str(article_id)
+    id_str = str(article_id)
+    if not cleaned:
+        return id_str
+    if not (cleaned == id_str or cleaned.startswith(f"{id_str}-")):
+        cleaned = f"{id_str}-{cleaned}"
+    return cleaned[:MAX_SLUG_LENGTH].rstrip("-") or id_str
 
 
 def _parse_retry_after(header_value: str | None, fallback: float) -> float:
-    """Parse numeric Retry-After seconds safely, falling back on non-numeric values."""
+    """Parse numeric or HTTP-date Retry-After header, clamped safely to [0, 60] seconds."""
     if not header_value:
-        return fallback
+        return min(MAX_RETRY_AFTER_SECONDS, max(0.0, fallback))
+    raw = header_value.strip()
     try:
-        return max(0.0, float(header_value.strip()))
+        seconds = float(raw)
+        if not math.isfinite(seconds):
+            return min(MAX_RETRY_AFTER_SECONDS, max(0.0, fallback))
+        return min(MAX_RETRY_AFTER_SECONDS, max(0.0, seconds))
     except ValueError:
-        return fallback
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return min(MAX_RETRY_AFTER_SECONDS, max(0.0, delta))
+    except (TypeError, ValueError):
+        return min(MAX_RETRY_AFTER_SECONDS, max(0.0, fallback))
 
 
 class ZendeskScraper:
@@ -64,7 +82,12 @@ class ZendeskScraper:
         client: httpx.Client | None = None,
         max_retries: int = DEFAULT_MAX_RETRIES,
     ) -> None:
+        if max_retries < 0:
+            raise ValueError(f"max_retries must be >= 0, got {max_retries}")
         self.base_url = base_url.rstrip("/")
+        parsed_base = urlparse(self.base_url)
+        self._allowed_scheme = parsed_base.scheme.lower()
+        self._allowed_netloc = parsed_base.netloc.lower()
         self.max_retries = max_retries
         self._owns_client = client is None
         self._client = client or httpx.Client(
@@ -83,14 +106,22 @@ class ZendeskScraper:
         if self._owns_client:
             self._client.close()
 
+    def _validate_same_origin(self, url: str) -> None:
+        parsed = urlparse(url)
+        if (
+            parsed.scheme.lower() != self._allowed_scheme
+            or parsed.netloc.lower() != self._allowed_netloc
+        ):
+            raise ValueError(f"Refusing cross-origin pagination URL: {url!r}")
+
     def _get_json(self, url: str) -> dict[str, Any]:
         last_error: Exception | None = None
         for attempt in range(self.max_retries + 1):
             try:
                 response = self._client.get(url)
-                if response.status_code == 429:
+                if response.status_code in RETRYABLE_4XX_CODES or response.status_code >= 500:
                     last_error = httpx.HTTPStatusError(
-                        "Rate limited (429)",
+                        f"Retryable HTTP {response.status_code}",
                         request=response.request,
                         response=response,
                     )
@@ -100,22 +131,26 @@ class ZendeskScraper:
                         response.headers.get("Retry-After"),
                         fallback=float(2**attempt),
                     )
-                    logger.warning("Rate limited (429) on %s; sleeping %.1fs", url, wait_seconds)
+                    logger.warning(
+                        "HTTP %d on %s; retry %d/%d in %.1fs",
+                        response.status_code,
+                        url,
+                        attempt + 1,
+                        self.max_retries,
+                        wait_seconds,
+                    )
                     time.sleep(wait_seconds)
                     continue
-                if response.status_code >= 500:
-                    raise httpx.HTTPStatusError(
-                        f"Server error {response.status_code}",
-                        request=response.request,
-                        response=response,
-                    )
                 response.raise_for_status()
-                return response.json()
+                payload = response.json()
+                if not isinstance(payload, dict):
+                    raise ValueError(f"Expected JSON object from {url}, got {type(payload).__name__}")
+                return payload
             except (httpx.HTTPError, ValueError) as exc:
                 if (
                     isinstance(exc, httpx.HTTPStatusError)
                     and 400 <= exc.response.status_code < 500
-                    and exc.response.status_code != 429
+                    and exc.response.status_code not in RETRYABLE_4XX_CODES
                 ):
                     raise
                 last_error = exc
@@ -136,7 +171,13 @@ class ZendeskScraper:
 
     def _iter_paginated(self, initial_url: str, key: str) -> Iterator[dict[str, Any]]:
         next_url: str | None = initial_url
+        visited: set[str] = set()
         while next_url:
+            if next_url in visited:
+                logger.warning("Detected pagination cycle at %s; stopping.", next_url)
+                break
+            self._validate_same_origin(next_url)
+            visited.add(next_url)
             payload = self._get_json(next_url)
             for item in payload.get(key) or []:
                 yield item
