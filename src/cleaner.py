@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 import hashlib
-import html as html_lib
 import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 
-from bs4 import BeautifulSoup, NavigableString, Tag
+from bs4 import (
+    BeautifulSoup,
+    Comment,
+    Declaration,
+    Doctype,
+    NavigableString,
+    ProcessingInstruction,
+    Tag,
+)
 
 from src.scraper import RawArticle
 
@@ -27,15 +34,38 @@ CALLOUT_LABELS = {
     "info",
     "use case",
 }
-BOILERPLATE_HEADING_RE = re.compile(r"^that['\u2019]s\s+all!?$", re.IGNORECASE)
+BOILERPLATE_HEADING_RE = re.compile(
+    r"^that['\u2019]s\s+all!?(?:\s+(?:congratulations?!|it['\u2019]s\s+just\s+that\s+simple!?))?$",
+    re.IGNORECASE,
+)
 BOILERPLATE_TEXT_RE = re.compile(
-    r"optisigns\s+is\s+the\s+leader\s+in\s+digital\s+signage",
+    r"(?:optisigns\s+is\s+(?:the|a)\s+leader\s+in\s+digital\s+signage"
+    r"|if\s+you\s+have\s+(?:any\s+)?additional\s+questions,\s+concerns\s+or\s+(?:any\s+)?feedback\s+about\s+optisigns)",
     re.IGNORECASE,
 )
+RELATED_HEADING_RE = re.compile(r"^related\s+articles?:?$", re.IGNORECASE)
+PREV_NEXT_RE = re.compile(r"^(?:previous|next)\s+article\s*[-:\u2013\u2014]", re.IGNORECASE)
 NOISE_CLASS_RE = re.compile(
-    r"(^|[\s_-])(nav|navbar|sidebar|footer|advert|ads|banner|promo|cookie)($|[\s_-])",
+    r"(^|[\s_-])(navbar|sidebar|advert|ads|promo|cookie|breadcrumb)($|[\s_-])",
     re.IGNORECASE,
 )
+SAFE_LINK_SCHEMES = {"", "http", "https", "mailto"}
+SAFE_IFRAME_SCHEMES = {"http", "https"}
+TRACKING_QUERY_KEYS = {
+    "gclid",
+    "fbclid",
+    "dib",
+    "dib_tag",
+    "crid",
+    "sprefix",
+    "qid",
+    "sr",
+    "ref_",
+    "mc_cid",
+    "mc_eid",
+    "si",
+}
+IGNORED_STRING_TYPES = (Comment, Declaration, Doctype, ProcessingInstruction)
 
 
 @dataclass(frozen=True)
@@ -52,7 +82,8 @@ class CleanedArticle:
 
 
 def _collapse_inline(text: str) -> str:
-    return re.sub(r"[ \t\r\n]+", " ", text.replace("\xa0", " "))
+    text = text.replace("\xa0", " ").replace("\u200b", "")
+    return re.sub(r"[ \t\r\n]+", " ", text)
 
 
 def _is_descriptive_alt(alt: str) -> bool:
@@ -66,32 +97,59 @@ def _is_descriptive_alt(alt: str) -> bool:
     return True
 
 
-def _normalize_iframe_url(src: str) -> tuple[str, str] | None:
-    src = src.strip()
-    if not src:
+def _sanitize_url(raw_url: str, *, allowed_schemes: set[str]) -> str | None:
+    """Validate URL scheme, fix double-escaped &amp;, strip tracking params, and escape MD parens."""
+    url = raw_url.strip().replace("&amp;", "&")
+    if not url:
         return None
-    if src.startswith("//"):
-        src = "https:" + src
-    parsed = urlparse(src)
-    host = parsed.netloc.lower()
-    if "youtube.com" in host or "youtube-nocookie.com" in host:
+    if url.startswith("//"):
+        url = "https:" + url
+    parsed = urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in allowed_schemes:
+        return None
+    if scheme in {"http", "https"} and parsed.query:
+        kept = [
+            (k, v)
+            for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            if not (k.lower() in TRACKING_QUERY_KEYS or k.lower().startswith("utm_"))
+        ]
+        url = urlunparse(parsed._replace(query=urlencode(kept, doseq=True)))
+    return url.replace(" ", "%20").replace("(", "%28").replace(")", "%29")
+
+
+def _is_host(host: str, domain: str) -> bool:
+    return host == domain or host.endswith("." + domain)
+
+
+def _normalize_iframe_url(src: str) -> tuple[str, str] | None:
+    clean = _sanitize_url(src, allowed_schemes=SAFE_IFRAME_SCHEMES)
+    if not clean:
+        return None
+    parsed = urlparse(clean)
+    host = parsed.netloc.lower().split(":")[0]
+    if _is_host(host, "youtube.com") or _is_host(host, "youtube-nocookie.com"):
         match = re.search(r"/embed/([A-Za-z0-9_-]+)", parsed.path)
         if match:
             return "Embedded Video", f"https://www.youtube.com/watch?v={match.group(1)}"
-        return "Embedded Video", src
-    if "vimeo.com" in host:
-        return "Embedded Video", src
-    return "Embedded Media", src
+        return "Embedded Video", clean
+    if _is_host(host, "vimeo.com"):
+        return "Embedded Video", clean
+    return "Embedded Media", clean
 
 
 def _strip_noise(soup: BeautifulSoup) -> None:
+    # Remove HTML comments, doctypes, and processing instructions
+    for node in list(soup.find_all(string=lambda s: isinstance(s, IGNORED_STRING_TYPES))):
+        node.extract()
+
     # Remove scripts, styles, navigation chrome, and SVG icons
     for tag in soup.find_all(
         ["script", "style", "nav", "aside", "header", "footer", "noscript", "svg"]
     ):
         tag.decompose()
 
-    # Remove ad/nav wrapper blocks identified by class or id
+    # Remove explicit ad/nav wrapper blocks identified by class or id
     for tag in list(soup.find_all(["div", "section"])):
         if tag.parent is None:
             continue
@@ -102,17 +160,40 @@ def _strip_noise(soup: BeautifulSoup) -> None:
         ):
             tag.decompose()
 
-    # Remove repetitive promotional footer ("That's all! OptiSigns is the leader...")
+    # Remove "Related Articles" trailing sections to avoid cross-article RAG keyword pollution
+    for heading in list(soup.find_all(["h2", "h3", "h4"])):
+        if heading.parent is None:
+            continue
+        txt = _collapse_inline(heading.get_text(" ")).strip()
+        if RELATED_HEADING_RE.match(txt):
+            nxt = heading.find_next_sibling()
+            while nxt is not None and nxt.name in {"ul", "ol", "p"}:
+                after = nxt.find_next_sibling()
+                if nxt.find("a", href=True) or not nxt.get_text(strip=True):
+                    nxt.decompose()
+                    nxt = after
+                else:
+                    break
+            heading.decompose()
+
+    # Remove Previous/Next navigation links and repetitive promotional footers
     for tag in list(soup.find_all(["h2", "h3", "h4", "p"])):
         if tag.parent is None:
             continue
         txt = _collapse_inline(tag.get_text(" ")).strip()
-        if BOILERPLATE_HEADING_RE.match(txt):
+        if PREV_NEXT_RE.match(txt) and len(txt) < 200:
+            tag.decompose()
+        elif BOILERPLATE_HEADING_RE.match(txt):
             nxt = tag.find_next_sibling()
-            if nxt is not None and BOILERPLATE_TEXT_RE.search(nxt.get_text(" ")):
+            if (
+                nxt is not None
+                and nxt.name in {"p", "h2", "h3", "h4"}
+                and len(_collapse_inline(nxt.get_text(" ")).strip()) < 450
+                and BOILERPLATE_TEXT_RE.search(nxt.get_text(" "))
+            ):
                 nxt.decompose()
-                tag.decompose()
-        elif BOILERPLATE_TEXT_RE.search(txt) and len(txt) < 400:
+            tag.decompose()
+        elif BOILERPLATE_TEXT_RE.search(txt) and len(txt) < 450:
             tag.decompose()
 
 
@@ -122,15 +203,36 @@ def _wrap_emphasis(raw_inner: str, marker: str) -> str:
         return " " if raw_inner else ""
     lead = " " if raw_inner.startswith(" ") else ""
     trail = " " if raw_inner.endswith(" ") else ""
-    # Avoid turning asterisk-only tags (e.g. <strong>*</strong>) into broken *****
     if set(stripped) <= {"*"}:
         return f"{lead}{stripped}{trail}"
-    if stripped.startswith(marker) and stripped.endswith(marker):
+    if stripped.startswith("*[Screenshot:") and stripped.endswith("]*"):
+        return f"{lead}{stripped}{trail}"
+    if marker == "**" and stripped.startswith("**") and stripped.endswith("**"):
+        return f"{lead}{stripped}{trail}"
+    if (
+        marker == "*"
+        and stripped.startswith("*")
+        and stripped.endswith("*")
+        and not stripped.startswith("**")
+    ):
         return f"{lead}{stripped}{trail}"
     return f"{lead}{marker}{stripped}{marker}{trail}"
 
 
+def _format_inline_code(txt: str) -> str:
+    txt = txt.replace("\xa0", " ").replace("\u200b", "").strip()
+    if not txt:
+        return ""
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", txt)), default=0)
+    fence = "`" * (max_ticks + 1)
+    if txt.startswith("`") or txt.endswith("`"):
+        return f"{fence} {txt} {fence}"
+    return f"{fence}{txt}{fence}"
+
+
 def _render_inline(node: Tag | NavigableString) -> str:
+    if isinstance(node, IGNORED_STRING_TYPES):
+        return ""
     if isinstance(node, NavigableString):
         return _collapse_inline(str(node))
     if not isinstance(node, Tag):
@@ -141,21 +243,23 @@ def _render_inline(node: Tag | NavigableString) -> str:
         return "\n"
     if name == "img":
         alt = _collapse_inline(str(node.get("alt") or "")).strip()
-        return f" *[Screenshot: {alt}]* " if _is_descriptive_alt(alt) else ""
-    if name == "code" and (not node.parent or node.parent.name != "pre"):
-        txt = node.get_text().strip()
-        if not txt:
+        if not _is_descriptive_alt(alt):
             return ""
-        tick = "``" if "`" in txt else "`"
-        return f"{tick}{txt}{tick}"
+        safe_alt = alt.replace("*", "").replace("[", "(").replace("]", ")")
+        return f" *[Screenshot: {safe_alt}]* "
+    if name == "code" and (not node.parent or node.parent.name != "pre"):
+        return _format_inline_code(node.get_text())
     if name == "a":
-        href = html_lib.unescape(str(node.get("href") or "").strip())
-        inner = "".join(_render_inline(c) for c in node.children).strip()
-        if not href:
-            return inner
+        raw_inner = "".join(_render_inline(c) for c in node.children)
+        inner = raw_inner.strip()
         if not inner:
             return ""
-        return f"[{inner}]({href})"
+        lead = " " if raw_inner.startswith(" ") else ""
+        trail = " " if raw_inner.endswith(" ") else ""
+        href = _sanitize_url(str(node.get("href") or ""), allowed_schemes=SAFE_LINK_SCHEMES)
+        if not href:
+            return f"{lead}{inner}{trail}"
+        return f"{lead}[{inner}]({href}){trail}"
     if name in {"strong", "b"}:
         raw_inner = "".join(_render_inline(c) for c in node.children)
         return _wrap_emphasis(raw_inner, "**")
@@ -164,9 +268,26 @@ def _render_inline(node: Tag | NavigableString) -> str:
         return _wrap_emphasis(raw_inner, "*")
     if name == "iframe":
         norm = _normalize_iframe_url(str(node.get("src") or ""))
-        return f"[{norm[0]}]({norm[1]})" if norm else ""
+        return f" [{norm[0]}]({norm[1]}) " if norm else ""
 
     return "".join(_render_inline(c) for c in node.children)
+
+
+def _extract_pre_text(node: Tag | NavigableString) -> str:
+    """Extract code text preserving <br> and block-element newlines inside <pre>."""
+    if isinstance(node, IGNORED_STRING_TYPES):
+        return ""
+    if isinstance(node, NavigableString):
+        return str(node)
+    if not isinstance(node, Tag):
+        return ""
+    name = node.name.lower()
+    if name == "br":
+        return "\n"
+    inner = "".join(_extract_pre_text(c) for c in node.children)
+    if name in {"div", "p", "li"}:
+        return inner + "\n"
+    return inner
 
 
 def _render_pre(tag: Tag) -> str:
@@ -179,19 +300,36 @@ def _render_pre(tag: Tag) -> str:
                 if candidate and candidate != "auto":
                     lang = candidate
                 break
-        code_text = code_tag.get_text()
-    else:
-        code_text = tag.get_text()
 
-    code_text = code_text.strip("\r\n")
+    code_text = _extract_pre_text(tag)
+    code_text = code_text.replace("\r\n", "\n").replace("\r", "\n")
+    code_text = code_text.replace("\xa0", " ").replace("\u200b", "")
+    code_text = code_text.strip("\n")
     if not code_text.strip():
         return ""
-    fence = "````" if "```" in code_text else "```"
+    max_ticks = max((len(m.group(0)) for m in re.finditer(r"`+", code_text)), default=0)
+    fence = "`" * max(3, max_ticks + 1)
     return f"{fence}{lang}\n{code_text}\n{fence}"
 
 
+def _direct_table_rows(table: Tag) -> list[Tag]:
+    """Return only <tr> rows belonging directly to this table (not nested tables)."""
+    rows: list[Tag] = []
+    for child in table.children:
+        if not isinstance(child, Tag):
+            continue
+        name = child.name.lower()
+        if name == "tr":
+            rows.append(child)
+        elif name in {"thead", "tbody", "tfoot"}:
+            rows.extend(
+                c for c in child.children if isinstance(c, Tag) and c.name.lower() == "tr"
+            )
+    return rows
+
+
 def _render_table(tag: Tag) -> str:
-    rows = tag.find_all("tr")
+    rows = _direct_table_rows(tag)
     if not rows:
         return ""
 
@@ -223,7 +361,7 @@ def _render_table(tag: Tag) -> str:
         return "\n".join(f"> {line}" for line in cells_flat)
 
     padded = [r + [""] * (max_cols - len(r)) for r in matrix]
-    escaped = [[cell.replace("|", "\\|") for cell in r] for r in padded]
+    escaped = [[re.sub(r"(?<!\\)\|", r"\|", cell) for cell in r] for r in padded]
     header = "| " + " | ".join(escaped[0]) + " |"
     separator = "| " + " | ".join(["---"] * max_cols) + " |"
     body_rows = ["| " + " | ".join(r) + " |" for r in escaped[1:]]
@@ -233,19 +371,20 @@ def _render_table(tag: Tag) -> str:
 def _render_list(tag: Tag, depth: int = 0) -> str:
     ordered = tag.name.lower() == "ol"
     indent = "  " * depth
+    child_indent = "  " * (depth + 1)
     lines: list[str] = []
     idx = 1
 
     for item in tag.find_all("li", recursive=False):
         inline_parts: list[str] = []
-        nested_blocks: list[str] = []
+        nested_blocks: list[tuple[str, str]] = []
         for sub in item.children:
             if isinstance(sub, Tag) and sub.name.lower() in {"ul", "ol"}:
-                nested_blocks.append(_render_list(sub, depth + 1))
+                nested_blocks.append(("list", _render_list(sub, depth + 1)))
             elif isinstance(sub, Tag) and sub.name.lower() == "pre":
-                nested_blocks.append(_render_pre(sub))
+                nested_blocks.append(("block", _render_pre(sub)))
             elif isinstance(sub, Tag) and sub.name.lower() == "table":
-                nested_blocks.append(_render_table(sub))
+                nested_blocks.append(("block", _render_table(sub)))
             else:
                 inline_parts.append(_render_inline(sub))
 
@@ -254,9 +393,17 @@ def _render_list(tag: Tag, depth: int = 0) -> str:
         if text:
             lines.append(f"{indent}{prefix}{text}")
             idx += 1
-        for block in nested_blocks:
-            if block.strip():
+        for kind, block in nested_blocks:
+            if not block.strip():
+                continue
+            if kind == "list":
                 lines.append(block)
+            else:
+                indented = "\n".join(
+                    f"{child_indent}{bl}" if bl else "" for bl in block.splitlines()
+                )
+                lines.append("")
+                lines.append(indented)
 
     return "\n".join(lines)
 
@@ -264,6 +411,8 @@ def _render_list(tag: Tag, depth: int = 0) -> str:
 def _render_blocks(container: Tag) -> list[str]:
     blocks: list[str] = []
     for child in container.children:
+        if isinstance(child, IGNORED_STRING_TYPES):
+            continue
         if isinstance(child, NavigableString):
             txt = _collapse_inline(str(child)).strip()
             if txt:
@@ -316,28 +465,50 @@ def _render_blocks(container: Tag) -> list[str]:
         elif name == "img":
             alt = _collapse_inline(str(child.get("alt") or "")).strip()
             if _is_descriptive_alt(alt):
-                blocks.append(f"*[Screenshot: {alt}]*")
+                safe_alt = alt.replace("*", "").replace("[", "(").replace("]", ")")
+                blocks.append(f"*[Screenshot: {safe_alt}]*")
+        elif name in {"a", "strong", "b", "em", "i", "code"}:
+            txt = _render_inline(child).strip()
+            if txt:
+                blocks.append(txt)
         else:
             blocks.extend(_render_blocks(child))
     return blocks
 
 
+def _merge_bold_outside_code(line: str) -> str:
+    if line.strip() == "****":
+        return line
+    parts = re.split(r"(`+[^`]*`+)", line)
+    for i in range(0, len(parts), 2):
+        parts[i] = re.sub(r"(?<!\*)\*\*\*\*(?!\*)", "", parts[i])
+    return "".join(parts)
+
+
 def _post_normalize_markdown(md: str) -> str:
-    """Fix minor adjacent emphasis/screenshot formatting artifacts outside code fences."""
+    """Fix minor adjacent emphasis/screenshot artifacts without touching code fences or spans."""
     lines: list[str] = []
-    in_code = False
+    open_fence_len = 0
     for line in md.splitlines():
-        if re.match(r"^`{3,}", line):
-            in_code = not in_code
+        fence_match = re.match(r"^\s{0,3}(`{3,})(.*)$", line)
+        if fence_match:
+            ticks_len = len(fence_match.group(1))
+            rest = fence_match.group(2).strip()
+            if open_fence_len == 0:
+                open_fence_len = ticks_len
+            elif ticks_len >= open_fence_len and not rest:
+                open_fence_len = 0
             lines.append(line)
             continue
-        if not in_code:
+        if open_fence_len == 0:
             line = line.replace("]* *[Screenshot:", "]*\n\n*[Screenshot:")
-            line = line.replace("]**[Screenshot:", "]*\n\n*[Screenshot:")
-            if line.strip() != "****":
-                line = re.sub(r"(?<!\*)\*\*\*\*(?!\*)", "", line)
+            line = _merge_bold_outside_code(line)
         lines.append(line)
-    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+    cleaned = "\n".join(lines)
+    # Remove trailing orphan horizontal rules left after stripping Related Articles / footers
+    cleaned = re.sub(r"(?:\n+---\s*)+\Z", "", cleaned)
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
 
 
 def html_to_markdown(html: str) -> str:
@@ -354,15 +525,19 @@ def compute_content_hash(
     *, title: str, html_url: str, category: str, section: str, body_markdown: str
 ) -> str:
     """Compute a deterministic SHA-256 hash of article content (ignoring volatile timestamps)."""
-    canonical = "\n".join([title, html_url, category, section, body_markdown])
+    canonical = json.dumps(
+        [title, html_url, category, section, body_markdown],
+        ensure_ascii=False,
+    )
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def clean_article(raw: RawArticle) -> CleanedArticle:
     """Normalize a RawArticle into a self-contained Markdown document with content hash."""
+    clean_title = _collapse_inline(raw.title).strip()
     body_md = html_to_markdown(raw.body_html)
     content_hash = compute_content_hash(
-        title=raw.title,
+        title=clean_title,
         html_url=raw.html_url,
         category=raw.category,
         section=raw.section,
@@ -373,25 +548,25 @@ def clean_article(raw: RawArticle) -> CleanedArticle:
         [
             "---",
             f"article_id: {raw.id}",
-            f"title: {json.dumps(raw.title)}",
-            f"url: {json.dumps(raw.html_url)}",
-            f"category: {json.dumps(raw.category)}",
-            f"section: {json.dumps(raw.section)}",
-            f"updated_at: {json.dumps(raw.updated_at)}",
+            f"title: {json.dumps(clean_title, ensure_ascii=False)}",
+            f"url: {json.dumps(raw.html_url, ensure_ascii=False)}",
+            f"category: {json.dumps(raw.category, ensure_ascii=False)}",
+            f"section: {json.dumps(raw.section, ensure_ascii=False)}",
+            f"updated_at: {json.dumps(raw.updated_at, ensure_ascii=False)}",
             "---",
         ]
     )
 
     markdown = (
         f"{frontmatter}\n\n"
-        f"# {raw.title}\n\n"
+        f"# {clean_title}\n\n"
         f"Article URL: {raw.html_url}\n\n"
         f"{body_md}\n"
     )
 
     return CleanedArticle(
         id=raw.id,
-        title=raw.title,
+        title=clean_title,
         slug=raw.slug,
         html_url=raw.html_url,
         updated_at=raw.updated_at,
@@ -403,8 +578,10 @@ def clean_article(raw: RawArticle) -> CleanedArticle:
 
 
 def save_markdown(article: CleanedArticle, output_dir: Path) -> Path:
-    """Write a cleaned article to `<output_dir>/<slug>.md` as UTF-8."""
+    """Write a cleaned article to `<output_dir>/<slug>.md` as UTF-8 LF with path containment."""
     output_dir.mkdir(parents=True, exist_ok=True)
-    path = output_dir / f"{article.slug}.md"
-    path.write_text(article.markdown, encoding="utf-8")
-    return path
+    target = (output_dir / f"{article.slug}.md").resolve()
+    if not target.is_relative_to(output_dir.resolve()):
+        raise ValueError(f"Unsafe article slug escapes output directory: {article.slug!r}")
+    target.write_text(article.markdown, encoding="utf-8", newline="\n")
+    return target
