@@ -4,6 +4,7 @@
 .env.*
 !.env.sample
 data/
+out/
 docs/
 tests/
 pyproject.toml
