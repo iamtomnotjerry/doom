@@ -49,3 +49,17 @@ def test_build_openai_chunking_strategy_schema() -> None:
 def test_count_tokens_handles_special_token_literals_safely() -> None:
     assert count_tokens("") == 0
     assert count_tokens("Prompt contains <|endoftext|> and <|fim_prefix|> safely.") > 0
+
+
+def test_negative_tokens_bool_params_and_analyze_markdown() -> None:
+    from src.chunking import analyze_markdown_chunks
+
+    with pytest.raises(ValueError):
+        estimate_chunk_count(-1, max_tokens=800, overlap_tokens=150)
+    with pytest.raises(ValueError):
+        build_openai_chunking_strategy(True, 0)  # type: ignore[arg-type]
+
+    stats = analyze_markdown_chunks("# Title\n\nShort guide.", max_tokens=800, overlap_tokens=150)
+    assert stats.tokens > 0
+    assert stats.chunks == 1
+

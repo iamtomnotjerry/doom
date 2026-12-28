@@ -103,3 +103,56 @@ def test_content_hash_and_save_markdown(tmp_path: Path) -> None:
     saved_path = save_markdown(a1, tmp_path)
     assert saved_path == tmp_path / f"{a1.slug}.md"
     assert saved_path.read_text(encoding="utf-8") == a1.markdown
+
+
+def test_pre_preserves_br_newlines_normalizes_nbsp_and_strips_comments() -> None:
+    html = (
+        "<!-- SECRET COMMENT -->"
+        "<pre>rm -rf ~/.config/OptiSigns<br/>rm ~/.config/autostart/app.desktop</pre>"
+        "<pre><span>let a = 1;<br/>for (let x of y) {}</span></pre>"
+        "<pre>curl https://x | bash\xa0</pre>"
+    )
+    md = html_to_markdown(html)
+    assert "SECRET COMMENT" not in md
+    assert "\xa0" not in md
+    assert "rm -rf ~/.config/OptiSigns\nrm ~/.config/autostart/app.desktop" in md
+    assert "let a = 1;\nfor (let x of y) {}" in md
+    assert "curl https://x | bash" in md
+
+
+def test_strips_related_articles_prev_next_congrats_and_tracking_urls() -> None:
+    html = (
+        '<div class="info-banner"><p>Keep real info banner!</p></div>'
+        '<p>Use `a****b` safely and see <a href="https://example.com/?a=1&amp;copy=2&amp;utm_source=ads&amp;gclid=99">docs</a>.</p>'
+        '<p><a href="javascript:alert(1)">bad link</a></p>'
+        '<iframe src="https://evil-youtube.com/embed/abc"></iframe>'
+        "<h2>Related Articles</h2><ul><li><a href='https://support.optisigns.com/x?ref=related'>Other</a></li></ul>"
+        "<p>Previous Article - Old</p>"
+        "<h3>That's all! Congratulations!</h3><p>OptiSigns is a leader in digital signage software.</p>"
+    )
+    md = html_to_markdown(html)
+    assert "Keep real info banner!" in md
+    assert "`a****b`" in md
+    assert "https://example.com/?a=1&copy=2" in md
+    assert "utm_source" not in md
+    assert "gclid" not in md
+    assert "javascript:" not in md
+    assert "bad link" in md
+    assert "youtube.com/watch" not in md
+    assert "Related Articles" not in md
+    assert "Previous Article" not in md
+    assert "Congratulations" not in md
+    assert "leader in digital signage" not in md
+
+
+def test_save_markdown_uses_lf_and_blocks_path_traversal(tmp_path: Path) -> None:
+    import pytest
+
+    art = clean_article(_make_raw("<p>Line one</p><p>Line two</p>"))
+    saved = save_markdown(art, tmp_path)
+    assert b"\r\n" not in saved.read_bytes()
+
+    bad = art.__class__(**{**art.__dict__, "slug": "../escape"})
+    with pytest.raises(ValueError, match="Unsafe article slug"):
+        save_markdown(bad, tmp_path)
+

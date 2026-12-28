@@ -110,3 +110,23 @@ def test_scraper_retries_429_and_503_and_fails_fast_on_404(monkeypatch: pytest.M
             scraper._get_json("https://mock.local/always-429")
         assert isinstance(exc_info.value.__cause__, httpx.HTTPStatusError)
         assert attempts["always429"] == 3
+
+
+def test_retry_after_bounds_and_pagination_guards() -> None:
+    from src.scraper import _parse_retry_after
+
+    assert _parse_retry_after("inf", 2.0) == 2.0
+    assert _parse_retry_after("999999", 2.0) == 60.0
+    assert _parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 2.0) == 0.0
+
+    def bad_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"articles": [], "next_page": "https://evil.example/articles.json"},
+        )
+
+    client = httpx.Client(transport=httpx.MockTransport(bad_handler))
+    with ZendeskScraper("https://mock.local", client=client) as scraper:
+        with pytest.raises(ValueError, match="cross-origin"):
+            list(scraper._iter_paginated("https://mock.local/articles.json", "articles"))
+
