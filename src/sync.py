@@ -49,13 +49,19 @@ def plan_delta(
 ) -> DeltaPlan:
     """Compare freshly cleaned articles against remote vector-store metadata (pure function)."""
     completed_by_aid: dict[str, list[RemoteFileRecord]] = {}
+    in_progress_hashes: dict[str, set[str]] = {}
     cleanup_file_ids: list[str] = []
 
     for rec in remote_files:
         if rec.status in {"failed", "cancelled"}:
             cleanup_file_ids.append(rec.file_id)
             continue
-        if rec.status != "completed" or not rec.article_id:
+        if not rec.article_id:
+            continue
+        if rec.status == "in_progress":
+            in_progress_hashes.setdefault(rec.article_id, set()).add(rec.content_hash)
+            continue
+        if rec.status != "completed":
             continue
         completed_by_aid.setdefault(rec.article_id, []).append(rec)
 
@@ -63,9 +69,19 @@ def plan_delta(
     to_update: list[CleanedArticle] = []
     skipped: list[CleanedArticle] = []
     replace_old_files: dict[int, list[str]] = {}
+    seen_article_ids: set[int] = set()
 
     for article in articles:
-        recs = completed_by_aid.get(str(article.id), [])
+        if article.id in seen_article_ids:
+            continue
+        seen_article_ids.add(article.id)
+
+        aid_key = str(article.id)
+        if article.content_hash in in_progress_hashes.get(aid_key, set()):
+            skipped.append(article)
+            continue
+
+        recs = completed_by_aid.get(aid_key, [])
         if not recs:
             to_add.append(article)
             continue

@@ -37,13 +37,20 @@ def configure_logging() -> None:
     logging.getLogger("httpcore2").setLevel(logging.WARNING)
 
 
+def _non_negative_int(value: str) -> int:
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("--limit must be >= 0")
+    return parsed
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Scrape support articles, normalize to Markdown, and delta-sync to OpenAI Vector Store."
     )
     parser.add_argument(
         "--limit",
-        type=int,
+        type=_non_negative_int,
         default=0,
         help="Optional max number of articles to process (0 = all published articles).",
     )
@@ -119,6 +126,10 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("Starting scrape from %s (limit=%d)", settings.zendesk_base_url, args.limit)
         with ZendeskScraper(settings.zendesk_base_url) as scraper:
             raw_articles = scraper.fetch_articles(limit=args.limit)
+
+        if args.limit == 0 and not raw_articles:
+            logger.error("Scrape returned 0 articles; aborting sync to prevent empty run.")
+            return 1
 
         cleaned_articles = [clean_article(raw) for raw in raw_articles]
         logger.info("Cleaned %d articles to Markdown", len(cleaned_articles))

@@ -69,6 +69,8 @@ class OpenAIVectorStoreClient:
         """Return an existing vector store ID, reuse one with matching name, or create it."""
         if vector_store_id:
             store = self._client.vector_stores.retrieve(vector_store_id)
+            if store.status == "expired":
+                raise RuntimeError(f"Configured vector store {store.id} is expired.")
             logger.info("Using configured vector store: %s (%s)", store.id, store.name)
             return store.id
 
@@ -174,35 +176,42 @@ class OpenAIVectorStoreClient:
                 files=chunk_items,
             )
             counts = batch.file_counts
+            failed_count = int(counts.failed)
+            cancelled_count = int(counts.cancelled)
             batch_completed += int(counts.completed)
-            batch_failed += int(counts.failed)
+            batch_failed += failed_count + cancelled_count
             logger.info(
-                "Vector store batch %s finished: status=%s completed=%d failed=%d",
+                "Vector store batch %s finished: status=%s completed=%d failed=%d cancelled=%d",
                 batch.id,
                 batch.status,
                 counts.completed,
-                counts.failed,
+                failed_count,
+                cancelled_count,
             )
 
-            # Reconcile any individual files that failed indexing inside the batch
-            if counts.failed > 0:
-                for failed_file in self._client.vector_stores.file_batches.list_files(
+            # Reconcile any failed or cancelled files and prune orphaned OpenAI file objects
+            for status_filter, count_val in (("failed", failed_count), ("cancelled", cancelled_count)):
+                if count_val <= 0:
+                    continue
+                for bad_file in self._client.vector_stores.file_batches.list_files(
                     batch_id=batch.id,
                     vector_store_id=vector_store_id,
-                    filter="failed",
+                    filter=status_filter,
                     limit=100,
                 ):
-                    failed_aid = file_id_to_article_id.get(failed_file.id)
-                    if failed_aid is not None:
-                        uploaded_file_ids.pop(failed_aid, None)
-                        if failed_aid not in failed_article_ids:
-                            failed_article_ids.append(failed_aid)
-                        logger.error(
-                            "Indexing failed for article %s (file_id=%s): %s",
-                            failed_aid,
-                            failed_file.id,
-                            failed_file.last_error,
-                        )
+                    bad_aid = file_id_to_article_id.get(bad_file.id)
+                    if bad_aid is not None:
+                        uploaded_file_ids.pop(bad_aid, None)
+                        if bad_aid not in failed_article_ids:
+                            failed_article_ids.append(bad_aid)
+                    logger.error(
+                        "Indexing %s for article %s (file_id=%s): %s",
+                        status_filter,
+                        bad_aid,
+                        bad_file.id,
+                        bad_file.last_error,
+                    )
+                    self.delete_file(vector_store_id, bad_file.id)
 
         return UploadBatchResult(
             uploaded_file_ids=uploaded_file_ids,

@@ -112,6 +112,12 @@ class ZendeskScraper:
                 response.raise_for_status()
                 return response.json()
             except (httpx.HTTPError, ValueError) as exc:
+                if (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and 400 <= exc.response.status_code < 500
+                    and exc.response.status_code != 429
+                ):
+                    raise
                 last_error = exc
                 if attempt >= self.max_retries:
                     break
@@ -159,6 +165,7 @@ class ZendeskScraper:
 
         url = f"{self.base_url}/articles.json?per_page=100&sort_by=updated_at&sort_order=desc"
         articles: list[RawArticle] = []
+        seen_ids: set[int] = set()
         skipped_draft_or_empty = 0
 
         for item in self._iter_paginated(url, "articles"):
@@ -171,6 +178,9 @@ class ZendeskScraper:
                 continue
 
             article_id = int(item["id"])
+            if article_id in seen_ids:
+                continue
+            seen_ids.add(article_id)
             section_id = int(item.get("section_id") or 0)
             section_name, category_id = sections.get(section_id, ("", 0))
             category_name = categories.get(category_id, "")

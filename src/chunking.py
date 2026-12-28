@@ -53,7 +53,7 @@ def count_tokens(text: str, encoding_name: str = DEFAULT_ENCODING_NAME) -> int:
     """Count tokens in text using OpenAI's tiktoken tokenizer."""
     if not text:
         return 0
-    return len(_get_encoding(encoding_name).encode(text))
+    return len(_get_encoding(encoding_name).encode(text, disallowed_special=()))
 
 
 def estimate_chunk_count(token_count: int, max_tokens: int, overlap_tokens: int) -> int:
