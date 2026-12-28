@@ -156,3 +156,35 @@ def test_save_markdown_uses_lf_and_blocks_path_traversal(tmp_path: Path) -> None
     with pytest.raises(ValueError, match="Unsafe article slug"):
         save_markdown(bad, tmp_path)
 
+
+def test_empty_body_detection_and_iframe_userinfo_guard() -> None:
+    noise_only = clean_article(_make_raw("<nav>Menu</nav><script>x()</script>"))
+    assert noise_only.body_markdown == ""
+    assert "Article URL:" in noise_only.markdown
+
+    spoofed = html_to_markdown(
+        '<iframe src="https://youtube.com:443@evil.com/embed/abc"></iframe>'
+    )
+    assert "youtube.com/watch" not in spoofed
+    assert "evil.com" in spoofed
+
+
+def test_boilerplate_variants_and_markdown_edge_cases() -> None:
+    html = (
+        "<p>Real content stays.</p>"
+        "<p>If you have any additional questions, concerns, or any feedback about OptiSigns, reach out.</p>"
+        "<p>If you have any additional questions or any feedback about OptiSigns, reach out.</p>"
+        '<pre><code class="language-json\n```\ninjected">{"a": 1}</code></pre>'
+        '<p><a href="https://example.com/a\n\r\tb">clean link</a></p>'
+        "<table><tbody><tr><th>Col1</th><th>Col2</th></tr><tr><td>a \\\\| b</td><td>c \\| d</td></tr></tbody></table>"
+        "<ol><li>Outer<ul><li>Inner<pre><code>line1****line2</code></pre><table><tbody><tr><th>K</th><th>V</th></tr><tr><td>x</td><td>y</td></tr></tbody></table></li></ul></li></ol>"
+    )
+    md = html_to_markdown(html)
+    assert "Real content stays." in md
+    assert "additional questions" not in md.lower()
+    assert "injected" not in md
+    assert "[clean link](https://example.com/ab)" in md
+    assert "| a \\\\\\| b | c \\| d |" in md
+    assert "line1****line2" in md
+    assert "| K | V |" in md
+

@@ -58,6 +58,12 @@ def test_negative_tokens_bool_params_and_analyze_markdown() -> None:
         estimate_chunk_count(-1, max_tokens=800, overlap_tokens=150)
     with pytest.raises(ValueError):
         build_openai_chunking_strategy(True, 0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_openai_chunking_strategy(800.5, 10)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        build_openai_chunking_strategy(800, 10.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        estimate_chunk_count(12.5, max_tokens=800, overlap_tokens=150)  # type: ignore[arg-type]
 
     stats = analyze_markdown_chunks("# Title\n\nShort guide.", max_tokens=800, overlap_tokens=150)
     assert stats.tokens > 0

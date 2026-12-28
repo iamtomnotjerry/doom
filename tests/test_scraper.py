@@ -130,3 +130,33 @@ def test_retry_after_bounds_and_pagination_guards() -> None:
         with pytest.raises(ValueError, match="cross-origin"):
             list(scraper._iter_paginated("https://mock.local/articles.json", "articles"))
 
+    with pytest.raises(ValueError, match="Invalid Zendesk base_url"):
+        ZendeskScraper("ftp://mock.local")
+
+    def cycle_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"articles": [], "next_page": str(request.url)},
+        )
+
+    cycle_client = httpx.Client(transport=httpx.MockTransport(cycle_handler))
+    with ZendeskScraper("https://mock.local", client=cycle_client) as scraper:
+        with pytest.raises(RuntimeError, match="pagination cycle"):
+            list(scraper._iter_paginated("https://mock.local/articles.json", "articles"))
+
+    def bad_items_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"articles": "not-a-list", "next_page": None})
+
+    bad_items_client = httpx.Client(transport=httpx.MockTransport(bad_items_handler))
+    with ZendeskScraper("https://mock.local", client=bad_items_client) as scraper:
+        with pytest.raises(ValueError, match="Expected list"):
+            list(scraper._iter_paginated("https://mock.local/articles.json", "articles"))
+
+    def bad_next_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"articles": [], "next_page": 123})
+
+    bad_next_client = httpx.Client(transport=httpx.MockTransport(bad_next_handler))
+    with ZendeskScraper("https://mock.local", client=bad_next_client) as scraper:
+        with pytest.raises(ValueError, match="next_page"):
+            list(scraper._iter_paginated("https://mock.local/articles.json", "articles"))
+

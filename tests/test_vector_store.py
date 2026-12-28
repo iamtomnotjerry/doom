@@ -26,6 +26,7 @@ def _sample_article(article_id: int, *, slug: str = "sample-slug") -> CleanedArt
         section="Video",
         markdown=f"# Title {article_id}\n\nHello body.\n",
         content_hash=f"hash_{article_id}",
+        body_markdown="Hello body.",
     )
 
 
@@ -184,3 +185,50 @@ def test_upload_articles_cleans_orphans_on_batch_timeout_and_delete_ignores_404(
     assert "file_404" in deleted_raw_files
     assert len(client.list_files("vs_1")) == 1
     assert client.get_store_stats("vs_1")["usage_bytes"] == 123
+
+
+def test_upload_articles_cancels_and_detaches_on_non_timeout_error_and_validates_params() -> None:
+    cancelled_batches: list[str] = []
+    deleted_vs_files: list[str] = []
+    deleted_raw_files: list[str] = []
+
+    def boom_retrieve(*, batch_id: str, vector_store_id: str) -> Any:
+        raise RuntimeError("transient 500 during poll")
+
+    mock_openai = SimpleNamespace(
+        files=SimpleNamespace(
+            create=lambda file, purpose: SimpleNamespace(id="file_boom_1"),
+            delete=lambda file_id: deleted_raw_files.append(file_id),
+        ),
+        vector_stores=SimpleNamespace(
+            files=SimpleNamespace(
+                delete=lambda file_id, vector_store_id: deleted_vs_files.append(file_id),
+            ),
+            file_batches=SimpleNamespace(
+                create=lambda vector_store_id, files: SimpleNamespace(id="vsfb_boom"),
+                retrieve=boom_retrieve,
+                cancel=lambda batch_id, vector_store_id: cancelled_batches.append(batch_id),
+                list_files=lambda **kwargs: [],
+            ),
+        ),
+    )
+
+    client = OpenAIVectorStoreClient(client=mock_openai)
+    with pytest.raises(ValueError, match="batch_size"):
+        client.upload_articles("vs_1", [], max_tokens=800, overlap_tokens=150, batch_size=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="batch_size"):
+        client.upload_articles("vs_1", [], max_tokens=800, overlap_tokens=150, batch_size=1.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_workers"):
+        client.upload_articles("vs_1", [], max_tokens=800, overlap_tokens=150, max_workers=0)
+
+    res = client.upload_articles(
+        "vs_1",
+        [_sample_article(99)],
+        max_tokens=800,
+        overlap_tokens=150,
+        max_workers=1,
+    )
+    assert res.failed_article_ids == [99]
+    assert cancelled_batches == ["vsfb_boom"]
+    assert deleted_vs_files == ["file_boom_1"]
+    assert deleted_raw_files == ["file_boom_1"]

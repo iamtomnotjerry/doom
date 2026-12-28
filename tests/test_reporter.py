@@ -94,3 +94,41 @@ def test_merge_history_caps_rows() -> None:
     ]
     assert len(data_rows) == 30
     assert data_rows[0].startswith("| 2026-12-31T12:00:00Z")
+
+
+def test_publish_aborts_on_truncated_or_invalid_gist_payload() -> None:
+    for resp_json in [
+        {"files": {"run_history.md": {"truncated": True, "content": "..."}}},
+        ["not-a-dict"],
+        {"files": "not-a-dict"},
+    ]:
+        patch_called = {"called": False}
+
+        def handler(request: httpx.Request, body: object = resp_json) -> httpx.Response:
+            if request.method == "GET":
+                return httpx.Response(200, json=body)
+            patch_called["called"] = True
+            return httpx.Response(200, json={"html_url": "https://gist.github.com/x"})
+
+        client = httpx.Client(transport=httpx.MockTransport(handler))
+        res = publish_run_to_gist(_sample_payload(), gist_id=VALID_GIST_ID, token="ghp_test", client=client)
+        assert res is None
+        assert patch_called["called"] is False
+
+
+def test_publish_redacts_secrets_in_error_payload() -> None:
+    captured: dict[str, object] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"files": {}})
+        captured["body"] = json.loads(request.content.decode("utf-8"))
+        return httpx.Response(200, json={"html_url": f"https://gist.github.com/x/{VALID_GIST_ID}"})
+
+    payload = {**_sample_payload(), "error": "Boom using sk-proj-supersecret123456"}
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    url = publish_run_to_gist(payload, gist_id=VALID_GIST_ID, token="ghp_test", client=client)
+    assert url is not None
+    latest_json = captured["body"]["files"]["latest_run.json"]["content"]
+    assert "supersecret123456" not in latest_json
+    assert "sk-[REDACTED]" in latest_json

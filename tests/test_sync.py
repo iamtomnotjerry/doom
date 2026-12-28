@@ -27,6 +27,7 @@ def _article(article_id: int, body: str) -> CleanedArticle:
         section="Video",
         markdown=f"# Title {article_id}\n\nArticle URL: {url}\n\n{body}\n",
         content_hash=h,
+        body_markdown=body,
     )
 
 
@@ -235,15 +236,70 @@ def test_plan_delta_cleans_duplicates_failed_and_stale_in_progress() -> None:
     assert set(plan.cleanup_file_ids) == {"f1_dup", "f_bad"}
 
 
-def test_cli_validation_missing_key_and_empty_scrape(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cli_validation_missing_key_and_empty_scrape(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import json
+
     with pytest.raises(SystemExit):
         cli.parse_args(["--limit", "-5"])
 
     monkeypatch.setattr("src.config.load_dotenv", lambda **kwargs: False)
     monkeypatch.delenv("API_KEY", raising=False)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("LOG_GIST_ID", raising=False)
+    monkeypatch.delenv("LOG_GIST_TOKEN", raising=False)
     assert cli.main(["--dry-run"]) == 1
 
+    gist_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(cli, "publish_run_to_gist", lambda p: gist_calls.append(p))
     monkeypatch.setenv("API_KEY", "sk-test-fake")
     monkeypatch.setattr("src.scraper.ZendeskScraper.fetch_articles", lambda self, limit=0: [])
-    assert cli.main(["--dry-run"]) == 1
+    summary_file = tmp_path / "empty_summary.json"
+    assert cli.main(["--dry-run", "--summary-path", str(summary_file)]) == 1
+    assert gist_calls == []
+    data = json.loads(summary_file.read_text(encoding="utf-8"))
+    assert data["dry_run"] is True
+
+
+def test_cli_aborts_on_all_empty_cleaned_bodies_and_redacts_crash_errors(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    import json
+
+    from src.scraper import RawArticle
+
+    monkeypatch.setattr("src.config.load_dotenv", lambda **kwargs: False)
+    monkeypatch.delenv("LOG_GIST_ID", raising=False)
+    monkeypatch.delenv("LOG_GIST_TOKEN", raising=False)
+    monkeypatch.setenv("API_KEY", "sk-test-fake")
+    gist_calls: list[dict[str, object]] = []
+    monkeypatch.setattr(cli, "publish_run_to_gist", lambda p: gist_calls.append(p))
+
+    noise_raw = RawArticle(
+        id=1,
+        title="Only Noise",
+        slug="1-only-noise",
+        html_url="https://support.optisigns.com/hc/en-us/articles/1-only-noise",
+        body_html="<nav>Menu</nav><script>x()</script>",
+        updated_at="2026-12-28T00:00:00Z",
+        edited_at="2026-12-28T00:00:00Z",
+        category="Apps",
+        section="Video",
+        labels=(),
+    )
+    monkeypatch.setattr("src.scraper.ZendeskScraper.fetch_articles", lambda self, limit=0: [noise_raw])
+    s1 = tmp_path / "empty_clean.json"
+    assert cli.main(["--dry-run", "--summary-path", str(s1)]) == 1
+    assert gist_calls == []
+    assert "empty bodies" in json.loads(s1.read_text(encoding="utf-8"))["error"]
+
+    def boom_fetch(self, limit=0):
+        raise RuntimeError("Upstream failed with sk-proj-secret1234567890")
+
+    monkeypatch.setattr("src.scraper.ZendeskScraper.fetch_articles", boom_fetch)
+    s2 = tmp_path / "crash.json"
+    assert cli.main(["--dry-run", "--summary-path", str(s2)]) == 1
+    err = json.loads(s2.read_text(encoding="utf-8"))["error"]
+    assert "secret1234567890" not in err
+    assert "sk-[REDACTED]" in err
