@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import html as html_lib
 import json
 import re
 from dataclasses import dataclass
@@ -121,6 +122,9 @@ def _wrap_emphasis(raw_inner: str, marker: str) -> str:
         return " " if raw_inner else ""
     lead = " " if raw_inner.startswith(" ") else ""
     trail = " " if raw_inner.endswith(" ") else ""
+    # Avoid turning asterisk-only tags (e.g. <strong>*</strong>) into broken *****
+    if set(stripped) <= {"*"}:
+        return f"{lead}{stripped}{trail}"
     if stripped.startswith(marker) and stripped.endswith(marker):
         return f"{lead}{stripped}{trail}"
     return f"{lead}{marker}{stripped}{marker}{trail}"
@@ -137,7 +141,7 @@ def _render_inline(node: Tag | NavigableString) -> str:
         return "\n"
     if name == "img":
         alt = _collapse_inline(str(node.get("alt") or "")).strip()
-        return f"*[Screenshot: {alt}]*" if _is_descriptive_alt(alt) else ""
+        return f" *[Screenshot: {alt}]* " if _is_descriptive_alt(alt) else ""
     if name == "code" and (not node.parent or node.parent.name != "pre"):
         txt = node.get_text().strip()
         if not txt:
@@ -145,7 +149,7 @@ def _render_inline(node: Tag | NavigableString) -> str:
         tick = "``" if "`" in txt else "`"
         return f"{tick}{txt}{tick}"
     if name == "a":
-        href = str(node.get("href") or "").strip()
+        href = html_lib.unescape(str(node.get("href") or "").strip())
         inner = "".join(_render_inline(c) for c in node.children).strip()
         if not href:
             return inner
@@ -318,6 +322,24 @@ def _render_blocks(container: Tag) -> list[str]:
     return blocks
 
 
+def _post_normalize_markdown(md: str) -> str:
+    """Fix minor adjacent emphasis/screenshot formatting artifacts outside code fences."""
+    lines: list[str] = []
+    in_code = False
+    for line in md.splitlines():
+        if re.match(r"^`{3,}", line):
+            in_code = not in_code
+            lines.append(line)
+            continue
+        if not in_code:
+            line = line.replace("]* *[Screenshot:", "]*\n\n*[Screenshot:")
+            line = line.replace("]**[Screenshot:", "]*\n\n*[Screenshot:")
+            if line.strip() != "****":
+                line = re.sub(r"(?<!\*)\*\*\*\*(?!\*)", "", line)
+        lines.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def html_to_markdown(html: str) -> str:
     """Convert raw Zendesk article HTML into clean, normalized Markdown."""
     soup = BeautifulSoup(html, "lxml")
@@ -325,7 +347,7 @@ def html_to_markdown(html: str) -> str:
     root = soup.body or soup
     blocks = _render_blocks(root)
     md = "\n\n".join(b for b in blocks if b.strip())
-    return re.sub(r"\n{3,}", "\n\n", md).strip()
+    return _post_normalize_markdown(md)
 
 
 def compute_content_hash(
