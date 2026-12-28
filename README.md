@@ -1,49 +1,37 @@
 # doom - Knowledge-Base Delta Sync Worker
 
-Containerized pipeline that scrapes published Zendesk Help Center articles (`399` docs across `13` categories / `74` sections), normalizes HTML into clean Markdown, and performs **stateless incremental delta sync** to an OpenAI Vector Store via API (`399` files, `1,055` chunks, `2.73 MB`).
+Containerized pipeline that scrapes all published Zendesk Help Center articles (`399` docs across `13` categories / `71` active sections), normalizes HTML into clean UTF-8 LF Markdown (`2.19 MiB`, `552k` tokens, `~962` client-side estimated chunks), and runs **stateless incremental delta sync** to an OpenAI Vector Store via API.
 
-## Setup
+## Setup & Run Locally
 
 ```bash
 python -m venv .venv
 # Windows PowerShell: .\.venv\Scripts\Activate.ps1  |  macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.sample .env   # set API_KEY=sk-... (never commit .env)
-```
+cp .env.sample .env   # set API_KEY=sk-... (LOG_GIST_ID / LOG_GIST_TOKEN / RUN_SOURCE are optional)
 
-## Run Locally & Docker
+python main.py               # scrape -> clean -> delta sync once (exits 0 on success)
+python main.py --dry-run     # read-only delta preview (creates/modifies nothing in OpenAI)
+pytest -v                    # offline unit & edge-case tests (<1s, $0 API cost)
 
-```bash
-# 1. Run full scrape -> clean -> delta sync once (exits 0 on success)
-python main.py
-
-# 2. Optional dry-run (computes delta counts without mutating OpenAI)
-python main.py --dry-run
-
-# 3. Run offline unit & edge-case tests (28 tests, <1s, $0 API cost)
-pytest -v
-
-# 4. Run containerized (exact single-shot contract, stateless, exits 0)
 docker build -t doom .
 docker run --rm -e API_KEY=sk-your-key doom main.py
 ```
 
-## Chunking & Stateless Delta Strategy
+## Cleaning, Chunking & Delta Strategy
 
-- **HTML Cleaning (`src/cleaner.py`)**: Converts 1-column `TIP`/`NOTE` callout tables to blockquotes, preserves multi-column GFM tables, code blocks (stripping `language-auto`), headings, relative links, YouTube/Vimeo `<iframe>` embeds, and descriptive UI screenshot alt text while stripping nav/scripts/marketing footers. Prepends YAML frontmatter + explicit `Article URL:` for reliable grounding.
-- **Chunking (`src/chunking.py`)**: Uses OpenAI Vector Store `static` chunking with **`max_chunk_size_tokens=800`** and **`chunk_overlap_tokens=150`** (`cl100k_base`). `800` tokens keeps multi-step guides intact without diluting retrieval precision; `150` overlap preserves step continuity across chunk boundaries (`399` files -> `619k` tokens -> `1,055` chunks).
-- **Stateless Delta Sync (`src/sync.py`)**: Computes deterministic SHA-256 `content_hash` over normalized content (ignoring volatile `updated_at`) and stores `article_id` + `content_hash` inside OpenAI Vector Store file `attributes`. Fresh containers compare remote metadata against scraped docs to upload only `added`/`updated` deltas. Updated articles upload and index the new version **before** deleting the old file (atomic-safe, zero downtime), and automatically reuse the existing `kb-articles` store by name even when `VECTOR_STORE_ID` is omitted.
-- **Model Choice**: Empirically benchmarked across 7 OpenAI models using the verbatim system prompt; **`gpt-6-luna`** passed 100% of formatting/grounding checks (`<= 5` bullets, literal `Article URL:`, zero hallucinations, including Chunk-3 bottom-of-article and out-of-scope queries) at 20x lower cost than `gpt-6.2-sol`.
+- **HTML Normalization (`src/cleaner.py`)**: Preserves headings, relative links, multi-column GFM tables, `<pre>` newlines (normalizing `\xa0`), YouTube/Vimeo `<iframe>` embeds, and descriptive UI alt text; converts 1-col `TIP`/`NOTE` tables to blockquotes; strips `<nav>`/`<script>`/`<style>`, HTML comments, `Related Articles`, promotional footers, unsafe `javascript:` links, and URL tracking params (`utm_*`, `gclid`, `dib`). Prepends YAML frontmatter + `Article URL:`.
+- **Chunking (`src/chunking.py`)**: Configures OpenAI Vector Store `static` chunking (`max_chunk_size_tokens=800`, `chunk_overlap_tokens=150`) to keep multi-step guides intact without losing boundary context. Local `tiktoken` (`cl100k_base`) logs client-side estimated chunk counts (`~962` chunks across `399` docs) alongside OpenAI's server-side `completed_files` and `usage_bytes`.
+- **Stateless Delta Sync (`src/sync.py`, `src/vector_store.py`)**: Stores `article_id`, `content_hash` (deterministic SHA-256), `title`, `section`, `category`, and `html_url` in OpenAI Vector Store file `attributes`. Fresh containers reuse `kb-articles` by name (even without `VECTOR_STORE_ID`), upload only `added`/`updated` deltas in bounded-timeout batches with orphan cleanup, replace updated docs atomically (new version indexed before deleting old), prune upstream deletions on full runs with a `20%` blast-radius safety cap, and keep `--dry-run` strictly read-only.
+- **Assistant Model**: Configured in OpenAI Playground with the verbatim 5-line system prompt (`src/config.py`) and **`gpt-6-luna`**, which satisfies `<= 5` steps, literal `Article URL:` citations, and strict doc-only grounding.
 
 ## Daily Scheduled Job & Public Logs
 
-Scheduled daily at **`02:17 UTC`** via GitHub Actions building and executing our `Dockerfile` (`.github/workflows/daily-sync.yml`):
+Scheduled daily at **`02:17 UTC`** on GitHub Actions Linux runners (`.github/workflows/daily-sync.yml`), executing `pytest -v` and our `Dockerfile` with public logs, downloadable `run_summary.json` artifact, and an auto-updated public Gist (chosen for reliable containerized scheduling with 1-click public auditability):
 
-- **Live Workflow Runs & Artifacts**: [Daily KB Delta Sync Workflow](https://github.com/iamtomnotjerry/doom/actions/workflows/daily-sync.yml) (Latest verified run: [#52307362485](https://github.com/iamtomnotjerry/doom/actions/runs/52307362485))
-- **Public Run History & Last-Run JSON**: [Public Execution Log Gist](https://gist.github.com/iamtomnotjerry/b69be39afefc553821b0b7aa2668c93b)
+- **Daily Workflow Runs & Artifacts**: [Daily KB Delta Sync Workflow](https://github.com/iamtomnotjerry/doom/actions/workflows/daily-sync.yml)
+- **Public Execution History & Last-Run JSON**: [Public Execution Log Gist](https://gist.github.com/iamtomnotjerry/b69be39afefc553821b0b7aa2668c93b)
 
 ## Assistant Sanity Check (`How do I add a YouTube video?`)
-
-Configured in OpenAI Playground (`gpt-6-luna`, verbatim system prompt, `File search` attached to API-populated `kb-articles`, `Web search` OFF):
 
 ![Assistant answering How do I add a YouTube video with Article URL citation](docs/screenshot-youtube.png)
