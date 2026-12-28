@@ -1,0 +1,26 @@
+# Secrets (never commit)
+.env
+.env.*
+!.env.sample
+
+# Python virtual env & caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local scraped data & run outputs
+data/
+*.log
+run_summary.json
+
+# Safety net: never commit test prompt PDFs
+*.pdf
+
+# OS / IDE junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
