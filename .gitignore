@@ -13,6 +13,7 @@ __pycache__/
 
 # Local scraped data & run outputs
 data/
+out/
 *.log
 run_summary.json
 

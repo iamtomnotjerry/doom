@@ -17,7 +17,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && python -c "import tiktoken; tiktoken.get_encoding('cl100k_base')" \
-    && chown -R appuser:appuser /app
+    && chown -R appuser:appuser /app \
+    && chmod -R a+rX /app/.tiktoken_cache
 
 # Copy application source owned directly by non-root user
 COPY --chown=appuser:appuser src/ ./src/

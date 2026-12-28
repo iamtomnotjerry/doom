@@ -21,6 +21,18 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run offline test suite
+        run: |
+          pip install --no-cache-dir -r requirements.txt
+          pytest -v
 
       - name: Build Docker image
         run: docker build -t doom .
@@ -32,27 +44,36 @@ jobs:
           LOG_GIST_ID: ${{ secrets.LOG_GIST_ID }}
           LOG_GIST_TOKEN: ${{ secrets.LOG_GIST_TOKEN }}
         run: |
-          mkdir -p out && chmod 777 out
+          rm -rf out && mkdir -p out
           docker run --rm \
+            --user "$(id -u):$(id -g)" \
             -v "$PWD/out:/out" \
             -e API_KEY \
             -e VECTOR_STORE_ID \
             -e LOG_GIST_ID \
             -e LOG_GIST_TOKEN \
             -e RUN_SOURCE="github-actions-docker" \
-            doom main.py --summary-path /out/run_summary.json
+            doom main.py --skip-save-local --summary-path /out/run_summary.json
 
       - name: Write job summary
         if: always() && hashFiles('out/run_summary.json') != ''
         run: |
           python3 -c '
           import json
-          d = json.load(open("out/run_summary.json"))
+          with open("out/run_summary.json", encoding="utf-8") as fh:
+              d = json.load(fh)
           print("### Daily Sync Summary\n")
           print("| Metric | Value |")
           print("| --- | --- |")
-          for k in ["timestamp_utc", "vector_store_id", "total_scraped", "added", "updated", "skipped", "failed", "files_embedded", "chunks_embedded", "total_files_in_store", "store_usage_bytes", "duration_seconds", "exit_code"]:
-              print(f"| `{k}` | `{d.get(k)}` |")
+          keys = [
+              "timestamp_utc", "vector_store_id", "total_scraped",
+              "added", "updated", "skipped", "stale_deleted", "failed",
+              "files_embedded", "estimated_chunks_embedded", "tokens_embedded",
+              "total_files_in_store", "store_usage_bytes", "duration_seconds", "exit_code",
+          ]
+          for k in keys:
+              v = str(d.get(k, "")).replace("|", "\\|").replace("\n", " ")
+              print(f"| `{k}` | `{v}` |")
           ' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload last run artifact
