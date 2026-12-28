@@ -1,0 +1,7 @@
+openai==3.76.1
+httpx==0.29.0
+beautifulsoup4==4.15.0
+lxml==6.2.1
+python-dotenv==1.2.5
+tiktoken==0.14.0
+pytest==9.2.0
