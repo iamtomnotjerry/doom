@@ -1,0 +1,15 @@
+.git/
+.venv/
+.env
+.env.*
+!.env.sample
+data/
+docs/
+tests/
+pyproject.toml
+__pycache__/
+*.py[cod]
+.pytest_cache/
+run_summary.json
+*.log
+*.pdf
